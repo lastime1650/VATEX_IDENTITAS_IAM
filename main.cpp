@@ -124,7 +124,7 @@ int main()
         }
     );
 
-    // IAM 등록된 회원에 대한 정보 조회
+    // IAM 등록된 회원인지 체크 
     APIsvr.Post(
         "/api/solution/iam/query/user",
         [&IneternalLogics](const httplib::Request& req, httplib::Response& res)
@@ -239,6 +239,13 @@ int main()
         "/api/solution/iam/query/event/user/by_agent_id", // agent_id를 받아서 user정보 반환
         [&IneternalLogics](const httplib::Request& req, httplib::Response& res)
         {
+            /*
+                -In-
+                {
+                    "agent_id": ...,
+                    "ticket": ... 당시 티겟
+                }
+            */
             json RequestBody;
             std::string fail_reason;
             try {
@@ -250,7 +257,11 @@ int main()
 
                 IAM::Server::Database::Structs::UserInfo info;
                 if (!IneternalLogics.DatabaseManager.Get_userinfo_BY_agent_id(
-                        RequestBody["agent_id"].get<std::string>(), info))
+                        RequestBody["agent_id"].get<std::string>(), 
+                        RequestBody["ticket"].get<std::string>(), 
+                        info
+                    )
+                )
                 {
                     fail_reason = "Not found user by agent_id";
                     goto FAIL;
@@ -275,6 +286,13 @@ int main()
         "/api/solution/iam/query/event/user/by_ipv4", // agent_id를 받아서 user정보 반환
         [&IneternalLogics](const httplib::Request& req, httplib::Response& res)
         {
+            /*
+                -In-
+                {
+                    "ipv4": ...,
+                    "ticket": ... 당시 티겟
+                }
+            */
             json RequestBody;
             std::string fail_reason;
             try {
@@ -286,7 +304,11 @@ int main()
 
                 IAM::Server::Database::Structs::UserInfo info;
                 if (!IneternalLogics.DatabaseManager.Get_userinfo_BY_ipv4(
-                        RequestBody["ipv4"].get<std::string>(), info))
+                        RequestBody["ipv4"].get<std::string>(), 
+                        RequestBody["ticket"].get<std::string>(), 
+                        info
+                    )
+                )
                 {
                     fail_reason = "Not found user by ipv4";
                     goto FAIL;
@@ -308,34 +330,7 @@ int main()
         
         }
     );
-    APIsvr.Post(
-        "/api/solution/iam/query/event/user/is_logon", // 현재 logon 중인가?
-        [&IneternalLogics](const httplib::Request& req, httplib::Response& res)
-        {
-            json RequestBody;
-            std::string fail_reason;
-            try {
-                RequestBody = json::parse(req.body);
-                if (!RequestBody.contains("userid")) {
-                    fail_reason = "Missing key: userid";
-                    goto FAIL;
-                }
-
-                std::string userid = RequestBody["userid"].get<std::string>();
-                bool is_logon = IneternalLogics.DatabaseManager.Is_Now_Login_User(userid);
-
-                json output = { {"userid", userid}, {"is_logon", is_logon} };
-                set_success_response(output, res);
-                return;
-            }
-            catch (...) {
-                fail_reason = "Invalid JSON body";
-            }
-
-        FAIL:
-            set_fail_response(fail_reason, res);
-        }
-    );
+    
     
 
     // IAM 등록된 회원에 대한 실시간 이벤트 정보 추가
@@ -343,14 +338,19 @@ int main()
         "/api/solution/iam/add/event/user",
         [&IneternalLogics](const httplib::Request& req, httplib::Response& res)
         {
+            
+            /*
+                -In-
+                {
+                    "ipv4": ...,
+                    "ticket": ... 당시 티겟
+                }
+            */
             /*
                 {
-                    "type" : "logon" or "logoff" or "ipv4" or "agentid" 중 하나
+                    "type" :  "ipv4" or "agentid" 중 하나
                     "data" : "해당 값"
 
-                    // if type == logon 또는 logoff 일 때 "data" 값
-                        => NULL 이거나 없거나 (무시함)
-                            => type그 자체만으로 상태를 나타내므로
                     // if type == ipv4 일 때 "data" 값
                         => 해당 유저에 대한 ipv4를 등록할 때, (NDR이나 EDR에서 요청될 수 있다.)
                 }
@@ -359,26 +359,22 @@ int main()
             std::string fail_reason;
             try {
                 RequestBody = json::parse(req.body);
-                if (!(RequestBody.contains("userid") && RequestBody.contains("type") && RequestBody.contains("requester"))) {
-                    fail_reason = "Missing keys (userid, type, requester)";
+                if (!(RequestBody.contains("ticket") && RequestBody.contains("type") && RequestBody.contains("requester"))) {
+                    fail_reason = "Missing keys (ticket, type, requester)";
                     goto FAIL;
                 }
 
-                std::string userid    = RequestBody["userid"].get<std::string>();
+                std::string ticket    = RequestBody["ticket"].get<std::string>();
                 std::string requester = RequestBody["requester"].get<std::string>();
                 std::string type      = RequestBody["type"].get<std::string>();
 
                 auto Now = IAM::Util::timestamp::GetNowTime();
 
                 bool result = false;
-                if (type == "logon")
-                    result = IneternalLogics.DatabaseManager.Insert_User_Event_Logon(userid, requester, Now);
-                else if (type == "logoff")
-                    result = IneternalLogics.DatabaseManager.Insert_User_Event_Logoff(userid, requester, Now);
-                else if (type == "agent_id" && RequestBody.contains("data"))
-                    result = IneternalLogics.DatabaseManager.Insert_User_Event_AgentId(userid, requester, RequestBody["data"], Now);
+                if (type == "agent_id" && RequestBody.contains("data"))
+                    result = IneternalLogics.DatabaseManager.Insert_User_Event_AgentId(ticket, requester, RequestBody["data"], Now);
                 else if (type == "ipv4" && RequestBody.contains("data"))
-                    result = IneternalLogics.DatabaseManager.Insert_User_Event_Ipv4(userid, requester, RequestBody["data"], Now);
+                    result = IneternalLogics.DatabaseManager.Insert_User_Event_Ipv4(ticket, requester, RequestBody["data"], Now);
                 else {
                     fail_reason = "Invalid type or missing data";
                     goto FAIL;

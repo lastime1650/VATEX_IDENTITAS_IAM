@@ -69,7 +69,7 @@ namespace IAM
                         // 2. 유저 권한 정보를 담는 테이블 
                         std::string Permissions_Table_Create_Execute = fmt::format(R"(
                             CREATE TABLE IF NOT EXISTS permissions (
-                                userid TEXT NOT NULL,
+                                ticket TEXT NOT NULL,
                                 timestamp TEXT NOT NULL,
                                 timestamp_nano INT NOT NULL,
                                 allow_method TEXT NOT NULL,
@@ -90,12 +90,12 @@ namespace IAM
                         )");
 
                         // 4. 실시간 IAM USER 활동 로그
-                        // * type은 "logon" or "logoff" or "ipv4" or "agentid" 중 하나
+                        // * type은 "ipv4" or "agentid" 중 하나
                         // * requester는 "ndr", "edr", "edr-agent-...", "ndr-sensor-..." 등 이 API를 호출한 자를 나타냄
                         std::string IAM_USER_EVENTS_Table_Create_Execute = fmt::format(R"(
                             CREATE TABLE IF NOT EXISTS user_events (
                                 
-                                userid TEXT NOT NULL,
+                                ticket TEXT NOT NULL,
                                 type TEXT NOT NULL,
                                 requester TEST NOT NULL,
 
@@ -132,6 +132,112 @@ namespace IAM
                     }
                     
                     ~IAMDatabase() = default;
+
+                    // 3. Ticket
+                    // 3-A. Generate-Ticket
+                    bool Generate_Ticket(std::string userid, std::string userpw, Structs::TicketInfo& output_ticket)
+                    {
+                        // 0. 유저 검증
+                        if(!User_valid_check__with_pw(userid, userpw))
+                            return false;
+
+                        unsigned long long TicketNumber = TicketExclusiveNum.load();
+                        if(TicketNumber == (unsigned long long)0xFFFFFFFFFFFFFFFF)
+                        {
+                            TicketExclusiveNum.store(0);
+                        }
+                        TicketExclusiveNum.fetch_add(1);
+
+                        std::string _ticket = IAM::Util::Base64::base64_encode( std::to_string(TicketNumber) + userid + std::to_string( IAM::Util::timestamp::Get_Real_Timestamp() ) );
+                        if(_ticket.empty())
+                            return false;
+                        
+                        // 1. 동일한 ticket이 있는 지 검토
+                        std::string QueryCmd_Ticket = fmt::format(R"(
+                            SELECT * 
+                            FROM user_tickets 
+                            WHERE ticket = '{}';
+                        )", _ticket);
+
+                        nlohmann::json::array_t result;
+                        if (!IAM_TICKETS->Query(QueryCmd_Ticket, result) || !result.empty())
+                            return false;
+
+                        // 2. 없으면 추가 "type" -> "new"
+                        unsigned long long StartTimestamp = IAM::Util::timestamp::Get_Real_Timestamp();
+                        unsigned long long TimeoutTimestamp = StartTimestamp + IAM_TICKET_TIMEOUT_DEFAULT_NANO_SEC__epoch;
+
+                        std::string InsertCmd = fmt::format(R"(
+                            INSERT INTO user_tickets (userid, ticket, type, start_timestamp_nano, timeout_timestamp_nano) 
+                            VALUES ( '{}', '{}', 'new', {}, {} );
+                        )", userid, _ticket, StartTimestamp, TimeoutTimestamp );
+
+                        if( !IAM_TICKETS->Execute(InsertCmd) )
+                            return false;
+                        
+
+                        output_ticket = Structs::TicketInfo{
+                            .UserId = userid,
+                            .Ticket = _ticket,
+                            .Start_Timestamp_Server = StartTimestamp,
+                            .Timeout_Timestamp_Server = TimeoutTimestamp
+                        };
+
+                        return true;
+                    }
+
+                    // 3-B. Check-Ticket
+                    bool Is_valid_ticket(std::string Ticket, Structs::TicketInfo* opt_output_info = nullptr)
+                    {
+                        std::string QueryCmd = fmt::format(R"(
+                            SELECT *
+                            FROM user_tickets
+                            WHERE ticket = '{}'
+                            ORDER BY timeout_timestamp_nano DESC
+                            LIMIT 1;
+                        )", Ticket);
+
+                        nlohmann::json::array_t result_timeout;
+                        if (!IAM_TICKETS->Query(QueryCmd, result_timeout) || result_timeout.empty())
+                            return false; // 해당 티켓은 애초에 발급 이력이 없다.
+                        
+                        // timeout 체ㅋ
+                        auto Ticket_Saved_Timeout_Timestamp = result_timeout[0]["timeout_timestamp_nano"].get<unsigned long long>();
+                        
+                        if(opt_output_info)
+                            *opt_output_info = Structs::TicketInfo{
+                                .UserId = result_timeout[0]["userid"].get<std::string>(),
+                                .Ticket = result_timeout[0]["ticket"].get<std::string>(),
+                                .Start_Timestamp_Server = result_timeout[0]["start_timestamp_nano"].get<unsigned long long>(),
+                                .Timeout_Timestamp_Server = Ticket_Saved_Timeout_Timestamp
+                            };
+
+                        if( Ticket_Saved_Timeout_Timestamp < IAM::Util::timestamp::Get_Real_Timestamp() )
+                            return false; // 만료. Expired
+
+                        return true;
+                    }
+
+                    // 3-C Update-ticket
+                    bool Update_ticket(std::string Ticket, Structs::TicketInfo& info)
+                    {
+
+                        // 단, valid된 상태에서만 가능
+                        if(!Is_valid_ticket(Ticket, &info) )
+                            return false;
+                        
+                        // 갱신
+                        auto ticket____timeout_timestamp = info.Timeout_Timestamp_Server + IAM_TICKET_TIMEOUT_DEFAULT_NANO_SEC__epoch;
+
+                        // Update 행 추가
+                        std::string InsertCmd = fmt::format(R"(
+                            INSERT INTO user_tickets (userid, ticket, type, start_timestamp_nano, timeout_timestamp_nano) 
+                            VALUES ( '{}', '{}', 'update', {}, {} );
+                        )", info.UserId, Ticket, info.Start_Timestamp_Server, ticket____timeout_timestamp );
+
+                        
+                        return IAM_TICKETS->Execute(InsertCmd);
+                    }
 
                     // 1. users 
 
@@ -194,123 +300,63 @@ namespace IAM
                     // 2. IAM USER EVENT
 
 
-                    // 2-A. Set "Logon"
-                    bool Insert_User_Event_Logon(
-                        std::string userid,
-                        std::string requester,
-                        IAM::Util::timestamp::TimestampSturct Now_Timestamp
-                    )
-                    {
-                        std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_events (userid, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
-                            VALUES ( '{}', '{}', 'logon', NULL, NULL, '{}', {} );
-                        )", userid, requester, Now_Timestamp.ISO, Now_Timestamp.nano );
-                        
-                        return Users->Execute(InsertCmd);
-                    }
-                    // 2-B. Set "Logoff"
-                    bool Insert_User_Event_Logoff(
-                        std::string userid,
-                        std::string requester,
-                        IAM::Util::timestamp::TimestampSturct Now_Timestamp
-                    )
-                    {
-                        std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_events (userid, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
-                            VALUES ( '{}', '{}', 'logoff', NULL, NULL, '{}', {} );
-                        )", userid, requester, Now_Timestamp.ISO, Now_Timestamp.nano );
-                        
-                        return Users->Execute(InsertCmd);
-                    }
+                    
                     // 2-C. Set "agent_id"
                     bool Insert_User_Event_AgentId(
-                        std::string userid,
+                        std::string ticket,
                         std::string requester,
                         std::string agent_id,
                         IAM::Util::timestamp::TimestampSturct Now_Timestamp
                     )
                     {
+                        if(!Is_valid_ticket(ticket) )
+                            return false;
+
                         std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_events (userid, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
+                            INSERT INTO user_events (ticket, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
                             VALUES ( '{}', '{}', 'agent_id', '{}', NULL, '{}', {} );
-                        )", userid, requester, agent_id, Now_Timestamp.ISO, Now_Timestamp.nano );
+                        )", ticket, requester, agent_id, Now_Timestamp.ISO, Now_Timestamp.nano );
                         
                         return Users->Execute(InsertCmd);
                     }
                     // 2-D. Set "ipv4"
                     bool Insert_User_Event_Ipv4(
-                        std::string userid,
+                        std::string ticket,
                         std::string requester,
                         std::string Ipv4,
                         IAM::Util::timestamp::TimestampSturct Now_Timestamp
                     )
                     {
+                        if(!Is_valid_ticket(ticket) )
+                            return false;
+
                         std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_events (userid, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
+                            INSERT INTO user_events (ticket, requester, type, agent_id, ipv4, timestamp, timestamp_nano) 
                             VALUES ( '{}', '{}', 'ipv4', NULL, '{}', '{}', {} );
-                        )", userid, requester, Ipv4, Now_Timestamp.ISO, Now_Timestamp.nano );
+                        )", ticket, requester, Ipv4, Now_Timestamp.ISO, Now_Timestamp.nano );
                         
                         return Users->Execute(InsertCmd);
                     }
-                    // 2-E. is_now_login? check
-                    bool Is_Now_Login_User(
-                        std::string userid
-                    )
-                    {
-                        std::string QueryCmd_Logon = fmt::format(R"(
-                            SELECT timestamp_nano FROM user_events WHERE userid = '{}' AND type = 'logon' ORDER BY timestamp_nano DESC LIMIT 1;
-                        )", userid);
-                        std::string QueryCmd_Logoff = fmt::format(R"(
-                            SELECT timestamp_nano FROM user_events WHERE userid = '{}' AND type = 'logoff' ORDER BY timestamp_nano DESC LIMIT 1;
-                        )", userid);
-                        
-                        // 1. Logon 체크
-                        // 2. Logoff 체크
-                        // 3. (1) , (2) 모두 만족시, 둘 nano Timestamp diff 체크 -> logoff가 더 수가크면 로그 오프중
-
-                        nlohmann::json::array_t logonResults;
-                        nlohmann::json::array_t logoffResults;
-
-                        unsigned long long lastLogonNano = 0;
-                        unsigned long long lastLogoffNano = 0;
-
-                        // 쿼리 실행
-                        if (IAM_USERS_EVENTS->Query(QueryCmd_Logon, logonResults))
-                        {
-                            if (!logonResults.empty())
-                                lastLogonNano = logonResults[0].value("timestamp_nano", 0ULL);
-                        }
-
-                        if (IAM_USERS_EVENTS->Query(QueryCmd_Logoff, logoffResults))
-                        {
-                            if (!logoffResults.empty())
-                                lastLogoffNano = logoffResults[0].value("timestamp_nano", 0ULL);
-                        }
-
-                        // 판단 로직
-                        if (lastLogonNano == 0 && lastLogoffNano == 0)
-                            return false; // 이벤트 없음 → 로그인 아님
-
-                        if (lastLogonNano > lastLogoffNano)
-                            return true;  // logon이 더 최근 → 로그인 상태
-
-                        return false;     // logoff가 더 최근 or 동일 → 로그오프 상태
-                    }
+                    
 
                     // 2-F. is_now_logoff? check (skip)
                     // 2-G. get_userinfo_BY_agent_id
                     bool Get_userinfo_BY_agent_id(
                         std::string agent_id,
+                        std::string ticket,
                         Structs::UserInfo& output
                     )
                     {
+                        if(!Is_valid_ticket(ticket) )
+                            return false;
+
                         std::string QueryCmd_UserId = fmt::format(R"(
                                 SELECT userid 
                                 FROM user_events 
-                                WHERE agent_id = '{}' 
+                                WHERE agent_id = '{}' AND ticket = '{}'
                                 ORDER BY timestamp_nano DESC 
                                 LIMIT 1;
-                        )", agent_id);
+                        )", agent_id, ticket);
 
                         nlohmann::json::array_t results_userid;
                         if (!IAM_USERS_EVENTS->Query(QueryCmd_UserId, results_userid) || results_userid.empty())
@@ -341,16 +387,20 @@ namespace IAM
                     // 2-H. get_userinfo_BY_ipv4
                     bool Get_userinfo_BY_ipv4(
                         std::string ipv4,
+                        std::string ticket,
                         Structs::UserInfo& output
                     )
                     {
+                        if(!Is_valid_ticket(ticket) )
+                            return false;
+                            
                         std::string QueryCmd_UserId = fmt::format(R"(
                                 SELECT userid 
                                 FROM user_events 
-                                WHERE ipv4 = '{}' 
+                                WHERE ipv4 = '{}' AND ticket = '{}'
                                 ORDER BY timestamp_nano DESC 
                                 LIMIT 1;
-                        )", ipv4);
+                        )", ipv4, ticket);
 
                         nlohmann::json::array_t results_userid;
                         if (!IAM_USERS_EVENTS->Query(QueryCmd_UserId, results_userid) || results_userid.empty())
@@ -378,111 +428,7 @@ namespace IAM
                         return true;
                     }
 
-                    // 3. Ticket
-                    // 3-A. Generate-Ticket
-                    bool Generate_Ticket(std::string userid, std::string userpw, Structs::TicketInfo& output_ticket)
-                    {
-                        // 0. 유저 검증
-                        if(!User_valid_check__with_pw(userid, userpw))
-                            return false;
-
-                        unsigned long long TicketNumber = TicketExclusiveNum.load();
-                        if(TicketNumber == (unsigned long long)0xFFFFFFFFFFFFFFFF)
-                        {
-                            TicketExclusiveNum.store(0);
-                        }
-                        TicketExclusiveNum.fetch_add(1);
-
-                        std::string _ticket = IAM::Util::Base64::base64_encode( std::to_string(TicketNumber) + userid + userpw + std::to_string( IAM::Util::timestamp::Get_Real_Timestamp() ) );
-                        if(_ticket.empty())
-                            return false;
-                        
-                        // 1. 동일한 ticket이 있는 지 검토
-                        std::string QueryCmd_Ticket = fmt::format(R"(
-                            SELECT * 
-                            FROM user_tickets 
-                            WHERE ticket = '{}';
-                        )", _ticket);
-
-                        nlohmann::json::array_t result;
-                        if (!IAM_TICKETS->Query(QueryCmd_Ticket, result) || !result.empty())
-                            return false;
-
-                        // 2. 없으면 추가 "type" -> "new"
-                        unsigned long long StartTimestamp = IAM::Util::timestamp::Get_Real_Timestamp();
-                        unsigned long long TimeoutTimestamp = StartTimestamp + IAM_TICKET_TIMEOUT_DEFAULT_NANO_SEC__epoch;
-
-                        std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_tickets (userid, ticket, type, start_timestamp_nano, timeout_timestamp_nano) 
-                            VALUES ( '{}', '{}', 'new', {}, {} );
-                        )", userid, _ticket, StartTimestamp, TimeoutTimestamp );
-
-                        if( !IAM_TICKETS->Execute(InsertCmd) )
-                            return false;
-                        
-
-                        output_ticket = Structs::TicketInfo{
-                            .UserId = userid,
-                            .Ticket = _ticket,
-                            .Start_Timestamp_Server = StartTimestamp,
-                            .Timeout_Timestamp_Server = TimeoutTimestamp
-                        };
-
-                        return true;
-                    }
-
-                    // 3-B. Check-Ticket
-                    bool Is_valid_ticket(std::string Ticket, Structs::TicketInfo* opt_output_info)
-                    {
-                        std::string QueryCmd = fmt::format(R"(
-                            SELECT *
-                            FROM user_tickets
-                            WHERE ticket = '{}'
-                            ORDER BY timeout_timestamp_nano DESC
-                            LIMIT 1;
-                        )", Ticket);
-
-                        nlohmann::json::array_t result_timeout;
-                        if (!IAM_TICKETS->Query(QueryCmd, result_timeout) || result_timeout.empty())
-                            return false; // 해당 티켓은 애초에 발급 이력이 없다.
-                        
-                        // timeout 체ㅋ
-                        auto Ticket_Saved_Timeout_Timestamp = result_timeout[0]["timeout_timestamp_nano"].get<unsigned long long>();
-                        
-                        if(opt_output_info)
-                            *opt_output_info = Structs::TicketInfo{
-                                .UserId = result_timeout[0]["userid"].get<std::string>(),
-                                .Ticket = result_timeout[0]["ticket"].get<std::string>(),
-                                .Start_Timestamp_Server = result_timeout[0]["start_timestamp_nano"].get<unsigned long long>(),
-                                .Timeout_Timestamp_Server = Ticket_Saved_Timeout_Timestamp
-                            };
-
-                        if( Ticket_Saved_Timeout_Timestamp < IAM::Util::timestamp::Get_Real_Timestamp() )
-                            return false; // 만료. Expired
-
-                        return true;
-                    }
-
-                    // 3-C Update-ticket
-                    bool Update_ticket(std::string Ticket, Structs::TicketInfo& info)
-                    {
-
-                        // 단, valid된 상태에서만 가능
-                        if(!Is_valid_ticket(Ticket, &info) )
-                            return false;
-                        
-                        // 갱신
-                        auto ticket____timeout_timestamp = info.Timeout_Timestamp_Server + IAM_TICKET_TIMEOUT_DEFAULT_NANO_SEC__epoch;
-
-                        // Update 행 추가
-                        std::string InsertCmd = fmt::format(R"(
-                            INSERT INTO user_tickets (userid, ticket, type, start_timestamp_nano, timeout_timestamp_nano) 
-                            VALUES ( '{}', '{}', 'update', {}, {} );
-                        )", info.UserId, Ticket, info.Start_Timestamp_Server, ticket____timeout_timestamp );
-
-                        
-                        return IAM_TICKETS->Execute(InsertCmd);
-                    }
+                    
 
                     
                 private:
